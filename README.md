@@ -178,7 +178,7 @@ No celular, abra o site e use *Adicionar à tela de início* (Android: menu do C
 140. Exportar `.ics` de tudo, de um calendário ou de um item
 141. Assinar um calendário por endereço (atualiza a cada 6 horas)
 142. Sincronização por uma pasta do Google Drive para computador (no `.exe`)
-143. Sincronização entre Windows, site e celular pela conta Google (pasta “Pepsi Doidão Workspace” no Drive)
+143. Sincronização entre Windows, site e celular pela conta Google (área privada do app no Drive; opcionalmente, a pasta “Pepsi Doidão Workspace”)
 144. Google Agenda nos dois sentidos
 
 ### Aparência e uso

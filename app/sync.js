@@ -1,6 +1,6 @@
 'use strict';
 /* ---------- Pasta visível no Google Drive (Pepsi Doidão Workspace) ----------
-   Os dados de sincronização ficam em "Meu Drive / Pepsi Doidão Workspace / <app>-sync.json",
+   Ligado no Workspace (opção "Pasta visível no Drive"), os dados ficam em "Meu Drive / Pepsi Doidão Workspace / <app>-sync.json",
    onde você (e o Claude) conseguem ver. Antes ficavam escondidos na área privada do app.
    - Na primeira vez, o arquivo da área privada é COPIADO para a pasta. O original nunca é apagado: vira cópia de segurança.
    - Se a conexão ainda não tem a permissão nova, tudo continua como antes, na área privada.
@@ -8,7 +8,10 @@
    O mesmo bloco está em todos os apps; mudou aqui, mude nos outros. */
 const PDW = (function () {
   const FOLDER = 'Pepsi Doidão Workspace', FM = 'application/vnd.google-apps.folder';
-  const SCOPES = ['drive.appdata', 'drive.file', 'drive.readonly'].map(s => 'https://www.googleapis.com/auth/' + s).join(' ');
+  const KEY = 'pdw-on', BASE = 'https://www.googleapis.com/auth/drive.appdata';
+  // Desligado por padrão: quem não ligar no Workspace continua exatamente como antes (só a área privada, mesma permissão).
+  const isOn = () => { try { return localStorage.getItem(KEY) === '1'; } catch (e) { return false; } };
+  const scopes = () => isOn() ? ['drive.appdata', 'drive.file', 'drive.readonly'].map(s => 'https://www.googleapis.com/auth/' + s).join(' ') : BASE;
   const noScope = e => /insufficient.*scope|insufficientPermissions|ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test((e && e.message) || '');
   const lock = (name, fn) => (typeof navigator !== 'undefined' && navigator.locks && navigator.locks.request) ? navigator.locks.request(name, fn) : fn();
   async function list(gfetch, q, order) {
@@ -40,6 +43,7 @@ const PDW = (function () {
   /* Onde está <name>. Devolve { id, parent, where }: id null = ainda não existe (crie com PDW.create em parent).
      where 'private' = conexão antiga, sem a permissão nova: segue na área privada. */
   async function locate(gfetch, name) {
+    if (!isOn()) return { id: await privateId(gfetch, name), parent: 'appDataFolder', where: 'private' };
     let dir;
     try { dir = await folder(gfetch); }
     catch (e) { if (!noScope(e)) throw e; return { id: await privateId(gfetch, name), parent: 'appDataFolder', where: 'private' }; }
@@ -58,7 +62,7 @@ const PDW = (function () {
   /* Caixa de entrada do Claude (<app>-claude.json). Só devolve algo quando mudou desde a última vez que este aparelho aplicou.
      Sem a permissão de leitura ampla, a busca volta vazia e nada acontece. */
   async function inbox(gfetch, app, dir) {
-    if (!dir || dir === 'appDataFolder') return null;
+    if (!isOn() || !dir || dir === 'appDataFolder') return null;
     const name = app + '-claude.json', key = 'pdw-inbox-' + name;
     try {
       const f = (await list(gfetch, "name='" + name + "' and '" + dir + "' in parents and trashed=false", 'modifiedTime desc'))[0];
@@ -72,12 +76,12 @@ const PDW = (function () {
   }
   function done(ib) { if (ib) try { localStorage.setItem(ib.key, ib.mark); } catch (e) {} }
   function parse(ib) { try { return ib ? JSON.parse(ib.text) : null; } catch (e) { console.warn('Caixa do Claude inválida:', e); return null; } }
-  return { FOLDER, SCOPES, locate, create, inbox, done, parse, list, noScope };
+  return { FOLDER, KEY, isOn, scopes, locate, create, inbox, done, parse, list, noScope };
 })();
 
 /* Alvorada — sincronização.
    1) Pasta (só no programa de Windows): grava alvorada-sync.json numa pasta do Google Drive para computador.
-   2) Conta Google (Windows, site e celular): guarda o mesmo arquivo na pasta “Pepsi Doidão Workspace” do Google Drive.
+   2) Conta Google (Windows, site e celular): guarda o mesmo arquivo na área do app no Google Drive (ou na pasta “Pepsi Doidão Workspace”, se ligada no Workspace).
    3) Google Agenda: eventos nos dois sentidos pela API do Calendar.
    Em todos os casos a mescla é por registro: vale a versão mais recente, e as exclusões são propagadas. */
 
@@ -184,7 +188,7 @@ const Sync = {
   async config(v) { const r = await Sync.api(v === 'choose' ? 'sync/choose' : 'sync/config', { method: 'POST', body: v === 'choose' ? '' : v }); Sync.info(await r.json()); Sync.error = ''; Sync.last = 0; await Sync.run(true); },
 
   /* ---------- Conta Google ---------- */
-  scopes: () => [S.set.gDrive && PDW.SCOPES, S.set.gCal && 'https://www.googleapis.com/auth/calendar'].filter(Boolean).join(' '),
+  scopes: () => [S.set.gDrive && PDW.scopes(), S.set.gCal && 'https://www.googleapis.com/auth/calendar'].filter(Boolean).join(' '),
   gis: () => Sync._gis || (Sync._gis = new Promise((res, rej) => { if (window.google && google.accounts) return res(); const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.onload = res; s.onerror = () => { Sync._gis = null; rej(new Error('Sem acesso ao Google. Verifique a internet.')); }; document.head.appendChild(s); })),
   // Abre a janela do Google. Precisa partir de um clique do usuário (os navegadores bloqueiam janelas espontâneas).
   async connect() {
