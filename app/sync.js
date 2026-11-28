@@ -1,7 +1,87 @@
 'use strict';
+/* ---------- Pasta visível no Google Drive (Pepsi Doidão Workspace) ----------
+   Ligado no Workspace (opção "Pasta visível no Drive"), os dados ficam em "Meu Drive / Pepsi Doidão Workspace / <app>-sync.json",
+   onde você (e o Claude) conseguem ver. Antes ficavam escondidos na área privada do app.
+   - Na primeira vez, o arquivo da área privada é COPIADO para a pasta. O original nunca é apagado: vira cópia de segurança.
+   - Se a conexão ainda não tem a permissão nova, tudo continua como antes, na área privada.
+   - "<app>-claude.json", na mesma pasta, é a caixa de entrada do Claude: o app só lê e mescla do jeito de sempre; nunca apaga.
+   O mesmo bloco está em todos os apps; mudou aqui, mude nos outros. */
+const PDW = (function () {
+  const FOLDER = 'Pepsi Doidão Workspace', FM = 'application/vnd.google-apps.folder';
+  const KEY = 'pdw-on', BASE = 'https://www.googleapis.com/auth/drive.appdata';
+  // Desligado por padrão: quem não ligar no Workspace continua exatamente como antes (só a área privada, mesma permissão).
+  const isOn = () => { try { return localStorage.getItem(KEY) === '1'; } catch (e) { return false; } };
+  const scopes = () => isOn() ? ['drive.appdata', 'drive.file', 'drive.readonly'].map(s => 'https://www.googleapis.com/auth/' + s).join(' ') : BASE;
+  const noScope = e => /insufficient.*scope|insufficientPermissions|ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test((e && e.message) || '');
+  const lock = (name, fn) => (typeof navigator !== 'undefined' && navigator.locks && navigator.locks.request) ? navigator.locks.request(name, fn) : fn();
+  async function list(gfetch, q, order) {
+    const r = await gfetch('drive/v3/files?q=' + encodeURIComponent(q) + '&orderBy=' + encodeURIComponent(order || 'createdTime') + '&pageSize=100&fields=files(id,name,modifiedTime)');
+    return r.ok ? ((await r.json()).files || []) : [];
+  }
+  async function privateId(gfetch, name) {
+    const r = await gfetch('drive/v3/files?spaces=appDataFolder&q=' + encodeURIComponent("name='" + name + "'") + '&fields=files(id)');
+    const j = r.ok ? await r.json() : {};
+    return (j.files && j.files[0] && j.files[0].id) || null;
+  }
+  async function create(gfetch, name, parent, body, type) {
+    const meta = { name, parents: [parent] };
+    if (parent !== 'appDataFolder') meta.appProperties = { pdw: name };
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
+    form.append('file', new Blob([body], { type: type || 'application/json' }));
+    return (await (await gfetch('upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', body: form })).json()).id;
+  }
+  // A pasta é achada pela marca que só este cliente OAuth enxerga, então uma pasta com o mesmo nome criada por outra pessoa não confunde.
+  function folder(gfetch) {
+    return lock('pdw-pasta', async () => {
+      const f = (await list(gfetch, "appProperties has { key='pdw' and value='pasta' } and trashed=false"))[0];
+      if (f) return f.id;
+      const r = await gfetch('drive/v3/files?fields=id', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: FOLDER, mimeType: FM, appProperties: { pdw: 'pasta' } }) });
+      return (await r.json()).id;
+    });
+  }
+  /* Onde está <name>. Devolve { id, parent, where }: id null = ainda não existe (crie com PDW.create em parent).
+     where 'private' = conexão antiga, sem a permissão nova: segue na área privada. */
+  async function locate(gfetch, name) {
+    if (!isOn()) return { id: await privateId(gfetch, name), parent: 'appDataFolder', where: 'private' };
+    let dir;
+    try { dir = await folder(gfetch); }
+    catch (e) { if (!noScope(e)) throw e; return { id: await privateId(gfetch, name), parent: 'appDataFolder', where: 'private' }; }
+    return lock('pdw-' + name, async () => {
+      const f = (await list(gfetch, "appProperties has { key='pdw' and value='" + name + "' } and '" + dir + "' in parents and trashed=false"))[0];
+      if (f) return { id: f.id, parent: dir, where: 'visible' };
+      // Migração: copia o conteúdo da área privada. Se a leitura falhar, gfetch lança erro e nada é criado.
+      const old = await privateId(gfetch, name);
+      if (old) {
+        const r = await gfetch('drive/v3/files/' + old + '?alt=media');
+        if (r.ok) { const body = await r.text(); if (body.trim()) return { id: await create(gfetch, name, dir, body), parent: dir, where: 'visible', migrated: true }; }
+      }
+      return { id: null, parent: dir, where: 'visible' };
+    });
+  }
+  /* Caixa de entrada do Claude (<app>-claude.json). Só devolve algo quando mudou desde a última vez que este aparelho aplicou.
+     Sem a permissão de leitura ampla, a busca volta vazia e nada acontece. */
+  async function inbox(gfetch, app, dir) {
+    if (!isOn() || !dir || dir === 'appDataFolder') return null;
+    const name = app + '-claude.json', key = 'pdw-inbox-' + name;
+    try {
+      const f = (await list(gfetch, "name='" + name + "' and '" + dir + "' in parents and trashed=false", 'modifiedTime desc'))[0];
+      if (!f) return null;
+      let seen = ''; try { seen = localStorage.getItem(key) || ''; } catch (e) {}
+      if (seen === f.id + '@' + f.modifiedTime) return null;
+      const r = await gfetch('drive/v3/files/' + f.id + '?alt=media');
+      if (!r.ok) return null;
+      return { text: await r.text(), key, mark: f.id + '@' + f.modifiedTime };
+    } catch (e) { console.warn('Caixa do Claude:', e); return null; }
+  }
+  function done(ib) { if (ib) try { localStorage.setItem(ib.key, ib.mark); } catch (e) {} }
+  function parse(ib) { try { return ib ? JSON.parse(ib.text) : null; } catch (e) { console.warn('Caixa do Claude inválida:', e); return null; } }
+  return { FOLDER, KEY, isOn, scopes, locate, create, inbox, done, parse, list, noScope };
+})();
+
 /* Alvorada — sincronização.
    1) Pasta (só no programa de Windows): grava alvorada-sync.json numa pasta do Google Drive para computador.
-   2) Conta Google (Windows, site e celular): guarda o mesmo arquivo na área do app no Google Drive.
+   2) Conta Google (Windows, site e celular): guarda o mesmo arquivo na área do app no Google Drive (ou na pasta “Pepsi Doidão Workspace”, se ligada no Workspace).
    3) Google Agenda: eventos nos dois sentidos pela API do Calendar.
    Em todos os casos a mescla é por registro: vale a versão mais recente, e as exclusões são propagadas. */
 
@@ -108,7 +188,7 @@ const Sync = {
   async config(v) { const r = await Sync.api(v === 'choose' ? 'sync/choose' : 'sync/config', { method: 'POST', body: v === 'choose' ? '' : v }); Sync.info(await r.json()); Sync.error = ''; Sync.last = 0; await Sync.run(true); },
 
   /* ---------- Conta Google ---------- */
-  scopes: () => [S.set.gDrive && 'https://www.googleapis.com/auth/drive.appdata', S.set.gCal && 'https://www.googleapis.com/auth/calendar'].filter(Boolean).join(' '),
+  scopes: () => [S.set.gDrive && PDW.scopes(), S.set.gCal && 'https://www.googleapis.com/auth/calendar'].filter(Boolean).join(' '),
   gis: () => Sync._gis || (Sync._gis = new Promise((res, rej) => { if (window.google && google.accounts) return res(); const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.onload = res; s.onerror = () => { Sync._gis = null; rej(new Error('Sem acesso ao Google. Verifique a internet.')); }; document.head.appendChild(s); })),
   // Abre a janela do Google. Precisa partir de um clique do usuário (os navegadores bloqueiam janelas espontâneas).
   async connect() {
@@ -118,7 +198,7 @@ const Sync = {
       const c = google.accounts.oauth2.initTokenClient({ client_id: S.set.gClient.trim(), scope: Sync.scopes(), callback: r => r.error ? rej(new Error(r.error_description || r.error)) : res(r), error_callback: e => rej(new Error(e.type === 'popup_closed' ? 'A janela do Google foi fechada.' : e.type === 'popup_failed_to_open' ? 'O navegador bloqueou a janela do Google.' : (e.message || 'Falha na autorização.'))) });
       c.requestAccessToken({ prompt: S.set.gWas ? '' : 'consent' });
     });
-    Sync.g.token = tok.access_token; Sync.g.exp = Date.now() + (tok.expires_in - 90) * 1000; Sync.g.error = ''; Sync.g.files = null;
+    Sync.g.token = tok.access_token; Sync.g.exp = Date.now() + (tok.expires_in - 90) * 1000; Sync.g.error = ''; Sync.g.files = null; Sync.g.at = null;
     localStorage.setItem('alvorada-g', JSON.stringify({ token: Sync.g.token, exp: Sync.g.exp }));
     S.set.gWas = true; Store.saveSet();
     await Sync.run(true);
@@ -152,11 +232,23 @@ const Sync = {
   },
   async driveSync() {
     Sync.g.files = null;
-    const fs = await Sync.driveFiles();
+    const fs = await Sync.driveFiles(), NAME = 'alvorada-sync.json';
+    // os dados vão para a pasta visível; os anexos (f-…) continuam na área privada
+    if (!Sync.g.at || Sync.g.at.where === 'private') Sync.g.at = await PDW.locate(Sync.gfetch, NAME);
+    const at = Sync.g.at;
     let remote = null;
-    if (fs['alvorada-sync.json']) { const r = await Sync.gfetch(`drive/v3/files/${fs['alvorada-sync.json']}?alt=media`); if (r.ok) remote = await r.json().catch(() => null); }
-    const changed = remote ? await Sync.merge(remote) : false, local = Sync.payload();
-    if (!remote || Sync.print(remote) !== Sync.print(local)) await Sync.driveUpload('alvorada-sync.json', JSON.stringify(local), 'application/json');
+    if (at.id) { const r = await Sync.gfetch(`drive/v3/files/${at.id}?alt=media`); if (r.ok) remote = await r.json().catch(() => null); else at.id = null; }
+    let changed = remote ? await Sync.merge(remote) : false;
+    // caixa de entrada do Claude: mesma mescla de sempre (vale a versão mais recente de cada registro)
+    const ib = await PDW.inbox(Sync.gfetch, 'alvorada', at.parent), extra = PDW.parse(ib);
+    if (extra) changed = (await Sync.merge(extra)) || changed;
+    const local = Sync.payload();
+    if (!remote || Sync.print(remote) !== Sync.print(local)) {
+      const body = JSON.stringify(local);
+      if (at.id) await Sync.gfetch(`upload/drive/v3/files/${at.id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
+      else at.id = await PDW.create(Sync.gfetch, NAME, at.parent, body);
+    }
+    PDW.done(ib);
     for (const f of S.filemeta) {
       if (fs['f-' + f.id]) continue;
       const rec = await DB.get('files', f.id); if (!rec || !rec.blob) continue;
